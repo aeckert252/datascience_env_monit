@@ -44,7 +44,7 @@ sites <- tibble::tribble(
   "FI-Let", "Lettosuo",                  "ENF", "Evergreen needleleaf forest on drained peatland", "Finland",   60.64183,   23.95952,  125,
   "US-Kon", "Konza Prairie LTER (KNZ)",  "GRA", "Tallgrass prairie",     "USA",       39.0824,  -96.5603,   417,
   "CN-Lch", "Luancheng",                 "CRO", "Cropland (winter wheat / maize)", "China",     37.88936,  114.69289, 50,
-  "AU-Cpr", "Calperum Chowilla",         "WSA", "Semi-arid mallee woodland (savanna)", "Australia", -34.0027,  140.5877,   NA
+  "AU-Cpr", "Calperum Chowilla",         "WSA", "Semi-arid mallee woodland (savanna)", "Australia", -34.0027,  140.5877,   67
 )
 site_levels <- sites$site_id
 site_cols <- c("DE-Lnf" = "#257de0", "FI-Let" = "#f47230", "US-Kon" = "#00b894",
@@ -77,7 +77,7 @@ The extreme value analysis (Step 4) is done on the annual maximum daily precipit
 
 ```{r}
 #| label: tbl-sites
-#| tbl-cap: "The five flux towers. IGBP = vegetation class of the International Geosphere-Biosphere Programme. Elevation in m a.s.l. (FLUXNET site list; CN-Lch from ChinaFLUX; not available for AU-Cpr). Flux years = years with good flux data (tower_sets_block4.csv)."
+#| tbl-cap: "The five flux towers. IGBP = vegetation class of the International Geosphere-Biosphere Programme. Elevation in m a.s.l. (FLUXNET site list; CN-Lch from ChinaFLUX; AU-Cpr apporx. 67m from TERN). Flux years = years with good flux data (tower_sets_block4.csv)."
 flux_years <- c("DE-Lnf" = "2002–2024", "FI-Let" = "2010–2025", "US-Kon" = "2004–2019",
                 "CN-Lch" = "2008–2020", "AU-Cpr" = "2010–2025")
 sites |>
@@ -477,6 +477,7 @@ The model with a linear trend in the location fits significantly better (likelih
 * Mann, H. B. (1945). Nonparametric tests against trend. *Econometrica* 13, 245–259.
 * Pettitt, A. N. (1979). A non-parametric approach to the change-point problem. *Applied Statistics* 28, 126–135.
 * Sen, P. K. (1968). Estimates of the regression coefficient based on Kendall's tau. *Journal of the American Statistical Association* 63, 1379–1389.
+* TERN (2026). Calperum Mallee SuperSite. https://www.tern.org.au/tern-ecosystem-processes/calperum-mallee-supersite/
 * Vuichard, N., Papale, D. (2015). Filling the gaps in meteorological continuous data measured at FLUXNET sites with ERA-Interim reanalysis. *Earth System Science Data* 7, 157–171.
 * Yue, S., Wang, C. Y. (2002). Applicability of prewhitening to eliminate the influence of serial correlation on the Mann-Kendall test. *Water Resources Research* 38(6), 1068.
 
