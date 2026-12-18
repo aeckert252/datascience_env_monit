@@ -1,0 +1,501 @@
+---
+title: "Mid-term report: Trends and extremes in the climate of my five flux towers"
+author: "Anna Eckert"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    code-summary: "Show code"
+    embed-resources: true
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(here)
+here::i_am("reports/midterm_report.qmd")
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(patchwork)
+library(knitr)
+library(trend)       # Mann-Kendall, Sen's slope, Pettitt (Block 6)
+library(modifiedmk)  # pre-whitened Mann-Kendall test (autocorrelation)
+library(lmomco)      # L-moments and GEV / Gumbel (Block 7)
+library(goftest)     # Anderson-Darling test
+library(extRemes)    # non-stationary GEV (Discussion)
+
+source(here("R", "read_era5.R"))
+
+set.seed(2026)
+
+# Site metadata: tower_sets_block4.csv (ILIAS) and the FLUXNET site list.
+# Elevation: FLUXNET site list; CN-Lch from ChinaFLUX; AU-Cpr not given there.
+sites <- tibble::tribble(
+  ~site_id, ~name,                       ~igbp, ~ecosystem,            ~country,    ~lat,      ~lon,      ~elev_m,
+  "DE-Lnf", "Leinefelde",                "DBF", "Deciduous broadleaf forest (beech)", "Germany",   51.328217,  10.3678,   451,
+  "FI-Let", "Lettosuo",                  "ENF", "Evergreen needleleaf forest on drained peatland", "Finland",   60.64183,   23.95952,  125,
+  "US-Kon", "Konza Prairie LTER (KNZ)",  "GRA", "Tallgrass prairie",     "USA",       39.0824,  -96.5603,   417,
+  "CN-Lch", "Luancheng",                 "CRO", "Cropland (winter wheat / maize)", "China",     37.88936,  114.69289, 50,
+  "AU-Cpr", "Calperum Chowilla",         "WSA", "Semi-arid mallee woodland (savanna)", "Australia", -34.0027,  140.5877,   NA
+)
+site_levels <- sites$site_id
+site_cols <- c("DE-Lnf" = "#257de0", "FI-Let" = "#f47230", "US-Kon" = "#00b894",
+               "CN-Lch" = "#f2a600", "AU-Cpr" = "#ee7fac")
+
+theme_set(theme_minimal(base_size = 11) +
+            theme(panel.grid.minor = element_blank(),
+                  strip.text = element_text(face = "bold")))
+
+fmt_p <- function(p) ifelse(is.na(p), "–", ifelse(p < 0.001, "<0.001", sprintf("%.3f", p)))
+```
+
+# Introduction
+
+Flux towers measure CO₂ and water exchange for only a few years: my five towers have 12–17 good years of flux data. To judge whether the climate at these sites is changing, and how often extreme weather occurs, I need a longer record. In this report I use 45 years (1981–2025) of ERA5 weather at each tower to test for non-stationarity (Block 6) and to estimate the probability of extremes (Block 7).
+
+The five towers cover very different climates: a beech forest in central Germany (DE-Lnf), a boreal forest on drained peat in southern Finland (FI-Let), a tallgrass prairie in Kansas (US-Kon), an irrigated cropland on the North China Plain (CN-Lch) and a semi-arid mallee woodland in South Australia (AU-Cpr).
+
+**RQ1 – Temperature.** Have the annual mean and the annual maximum of daily air temperature increased since 1981 at all five towers, and more strongly at the boreal site FI-Let than at the mid-latitude and Southern Hemisphere sites?
+
+*Hypothesis:* Both statistics increase significantly, by about 0.3–0.5 K per decade, with the largest trend at FI-Let because of high-latitude amplification (less snow cover, lower surface albedo). This matters because heat extremes stress the beech forest at DE-Lnf and the crops at CN-Lch, and warming speeds up peat decomposition at FI-Let.
+
+**RQ2 – Precipitation.** Has the wettest day of the year (annual maximum daily precipitation) become wetter since 1981, while annual precipitation sums show no significant trend?
+
+*Hypothesis:* Warmer air can hold about 7 % more water vapour per K (Clausius–Clapeyron relation), so heavy rain events should intensify, while total precipitation is limited by the surface energy budget and changes much less. This matters for erosion and runoff at the cropland (CN-Lch) and the prairie (US-Kon), and for the pulse-driven water supply of the semi-arid woodland (AU-Cpr).
+
+The extreme value analysis (Step 4) is done on the annual maximum daily precipitation, the series of RQ2.
+
+# Sites and data
+
+```{r}
+#| label: tbl-sites
+#| tbl-cap: "The five flux towers. IGBP = vegetation class of the International Geosphere-Biosphere Programme. Elevation in m a.s.l. (FLUXNET site list; CN-Lch from ChinaFLUX; not available for AU-Cpr). Flux years = years with good flux data (tower_sets_block4.csv)."
+flux_years <- c("DE-Lnf" = "2002–2024", "FI-Let" = "2010–2025", "US-Kon" = "2004–2019",
+                "CN-Lch" = "2008–2020", "AU-Cpr" = "2010–2025")
+sites |>
+  mutate(location = sprintf("%.2f° %s, %.2f° %s", abs(lat), ifelse(lat >= 0, "N", "S"),
+                            abs(lon), ifelse(lon >= 0, "E", "W")),
+         elev_m = ifelse(is.na(elev_m), "n/a", as.character(elev_m)),
+         flux_years = flux_years[site_id]) |>
+  select(ID = site_id, Name = name, IGBP = igbp, Ecosystem = ecosystem,
+         Country = country, Location = location, `Elevation (m)` = elev_m,
+         `Flux years` = flux_years) |>
+  kable()
+```
+
+**ERA5.** ERA5 is the fifth-generation atmospheric reanalysis of ECMWF (Hersbach et al., 2020): a weather model that is constrained by observations from all over the world, on a grid of about 0.25° (≈ 31 km). It is not measured at the tower. The FLUXNET product (Pastorello et al., 2020) delivers ERA5 for every tower as daily values for 1981–2025 (`<SITE>_FLUXNET_ERA5_DD_1981-2025_v1.3_r1.csv` in the FLUXNET zips). In this product the ERA5 meteorology is downscaled to the tower with the overlap period of tower measurements (Vuichard & Papale, 2015), which removes systematic offsets but cannot add small-scale variability that the grid does not resolve. I use two variables:
+
+* `TA_ERA`: daily mean air temperature (°C)
+* `P_ERA`: daily precipitation sum (mm d⁻¹)
+
+```{r}
+#| label: read-data
+daily <- bind_rows(lapply(site_levels, read_era5_dd)) |>
+  mutate(site_id = factor(site_id, levels = site_levels))
+
+# One value per year and tower (n = 45)
+annual <- daily |>
+  group_by(site_id, year) |>
+  summarise(TA_mean = mean(TA_ERA),     # annual mean of daily mean temperature
+            TA_max  = max(TA_ERA),      # warmest day of the year (highest daily mean)
+            P_sum   = sum(P_ERA),       # annual precipitation sum
+            P_max   = max(P_ERA),       # wettest day of the year (Rx1day)
+            .groups = "drop")
+
+stat_info <- tibble::tribble(
+  ~stat,     ~label,                                   ~unit,
+  "TA_mean", "Annual mean temperature",                "°C",
+  "TA_max",  "Warmest day (max. daily mean temperature)", "°C",
+  "P_sum",   "Annual precipitation",                   "mm",
+  "P_max",   "Wettest day (max. daily precipitation)", "mm d⁻¹"
+)
+
+annual_long <- annual |>
+  pivot_longer(c(TA_mean, TA_max, P_sum, P_max), names_to = "stat") |>
+  mutate(stat = factor(stat, levels = stat_info$stat))
+
+data_check <- daily |>
+  group_by(site_id) |>
+  summarise(first = min(year), last = max(year), years = n_distinct(year),
+            days = n(), missing = sum(is.na(TA_ERA) | is.na(P_ERA)))
+```
+
+All five files contain `r sum(data_check$days)` days without a single missing value (−9999); every year from `r min(data_check$first)` to `r max(data_check$last)` is complete, so each annual series has n = `r unique(data_check$years)` values. The four annual statistics are the annual mean of daily mean temperature, the warmest day of the year (highest *daily mean* temperature, not the daily maximum), the annual precipitation sum and the wettest day of the year (maximum daily precipitation, often called Rx1day).
+
+# Methods
+
+All analyses were done in R (R Core Team, 2025); the code is shown in the folded code blocks of this report and in `R/read_era5.R`. The report renders from a fresh clone of the repository once the FLUXNET zips are in `data/raw` (`Rscript get_my_towers.R 06`); the ERA5 file is read directly from the zip if no unzipped copy exists.
+
+**Annual series (Step 2).** For each tower, I computed the four annual statistics from the daily values (n = 45 years). Each series is smoothed with LOESS (span 0.75, local quadratic fit; `geom_smooth()`), as in Block 6. Temporal dependence is described by the lag-1 autocorrelation r₁ (`acf()`); with n = 45, |r₁| > 1.96/√45 = 0.29 is significantly different from zero at α = 0.05.
+
+**Tests for non-stationarity (Step 3).** H₀ is that the series is stationary; it is tested against H₁ (non-stationary) with two different methods, both at α = 0.05:
+
+1. *Gradual trend:* the non-parametric Mann–Kendall test (Mann, 1945; Kendall, 1975; `trend::mk.test`). The magnitude is the Sen's slope (Sen, 1968; `trend::sens.slope`), the median of all pairwise slopes, given per decade and as total change 1981–2025 (slope × 44 years). Because Mann–Kendall assumes independent values, I repeated it after pre-whitening (Yue & Wang, 2002; `modifiedmk::pwmk`): the lag-1 autocorrelation is removed from the series (x′ₜ = xₜ − r₁·xₜ₋₁) before the test.
+2. *Abrupt jump:* the non-parametric Pettitt test (Pettitt, 1979; `trend::pettitt.test`) for a single change point in the median. The magnitude of the jump is the median after minus the median before the change point.
+
+The two methods *agree* if both reject H₀ or both do not.
+
+**Extreme value analysis (Step 4).** I used the annual maximum daily precipitation (block maxima, block = 1 year) at each tower:
+
+* *Empirical return periods* with the Gringorten plotting position, p = (m − 0.44)/(N + 0.12), T = 1/(1 − p), where m is the rank in ascending order and N = 45 (Gringorten, 1963). Gringorten is nearly unbiased for Gumbel and GEV distributions (Cunnane, 1978).
+* *Distribution:* the generalized extreme value distribution (GEV). By the Fisher–Tippett–Gnedenko theorem it is the limit distribution of block maxima (Coles, 2001), and it contains the Gumbel distribution as the special case ξ = 0. Whether the extra shape parameter is needed was checked by comparing GEV and Gumbel with the goodness-of-fit measure below.
+* *Fitting:* method of L-moments (Hosking, 1990; `lmomco::lmoms`, `pargev`), which is robust for short samples such as n = 45. Note that `lmomco` uses κ = −ξ; I report ξ (ξ > 0: heavy, unbounded tail; ξ < 0: bounded tail).
+* *Goodness of fit:* Q-Q plot, probability (P-P) plot and return-level plot with the observations, and the Anderson–Darling statistic A² (`goftest::ad.test`), which gives weight to the tails. Because the parameters were estimated from the same data, the A² p-values are too high (optimistic); A² is therefore mainly used to compare GEV and Gumbel.
+* *Return levels* x_T = F⁻¹(1 − 1/T) for T = 10, 20 and 50 years, with 95 % confidence intervals from a non-parametric bootstrap (2000 resamples of the 45 annual maxima, refit by L-moments, 2.5 % and 97.5 % quantiles), as in Block 7.
+
+# Results
+
+## Annual series
+
+```{r}
+#| label: tests
+run_tests <- function(x, years) {
+  n   <- length(x)
+  mk  <- mk.test(x)
+  ss  <- sens.slope(x)
+  pwm <- pwmk(x)
+  pt  <- pettitt.test(x)
+  k   <- pt$estimate[1]                         # last year before the change
+  tibble(r1        = acf(x, plot = FALSE)$acf[2],
+         tau       = unname(mk$estimates["tau"]),
+         p_mk      = mk$p.value,
+         p_pw      = unname(pwm["P-value"]),
+         sen       = unname(ss$estimates) * 10,       # per decade
+         sen_lo    = ss$conf.int[1] * 10,
+         sen_hi    = ss$conf.int[2] * 10,
+         total     = unname(ss$estimates) * (max(years) - min(years)),
+         cp_year   = years[k],
+         p_pettitt = pt$p.value,
+         jump      = median(x[(k + 1):n]) - median(x[1:k]))
+}
+
+results <- annual_long |>
+  group_by(site_id, stat) |>
+  arrange(year, .by_group = TRUE) |>
+  reframe(run_tests(value, year)) |>
+  mutate(sig_mk  = p_mk < 0.05,
+         sig_pt  = p_pettitt < 0.05,
+         agree   = ifelse(sig_mk == sig_pt, "yes", "no"))
+```
+
+```{r}
+#| label: fig-series
+#| fig-width: 9
+#| fig-height: 9
+#| fig-cap: "Annual series 1981–2025 of the four statistics at the five towers (ERA5, one point per year). Thick line: LOESS smoother (span 0.75) with its 95 % band. Dashed vertical line: change point found by the Pettitt test, shown only where it is significant (p < 0.05). Rows have their own y-axis; the unit is given in the row label."
+pt_lines <- results |> filter(sig_pt) |> select(site_id, stat, cp_year)
+row_lab <- setNames(paste0(stat_info$label, " (", stat_info$unit, ")"), stat_info$stat) |>
+  sapply(function(s) paste(strwrap(s, 22), collapse = "\n"))
+
+ggplot(annual_long, aes(year, value)) +
+  geom_line(colour = "grey70", linewidth = 0.4) +
+  geom_point(colour = "grey45", size = 0.8) +
+  geom_smooth(aes(colour = site_id, fill = site_id), method = "loess",
+              span = 0.75, linewidth = 1.1, alpha = 0.15) +
+  geom_vline(data = pt_lines, aes(xintercept = cp_year + 0.5),
+             linetype = "dashed", colour = "grey20", linewidth = 0.4) +
+  facet_grid(stat ~ site_id, scales = "free_y",
+             labeller = labeller(stat = row_lab)) +
+  scale_colour_manual(values = site_cols, guide = "none") +
+  scale_fill_manual(values = site_cols, guide = "none") +
+  scale_x_continuous(breaks = c(1990, 2010)) +
+  labs(x = NULL, y = NULL) +
+  theme(strip.text.y = element_text(angle = 0, hjust = 0, size = 8))
+```
+
+```{r}
+#| label: tbl-acf
+#| tbl-cap: "Lag-1 autocorrelation r₁ of the 20 annual series (n = 45). Values marked with * exceed the 95 % limit of ±0.29, i.e. the values of consecutive years are not independent."
+results |>
+  mutate(r1 = sprintf("%.2f%s", r1, ifelse(abs(r1) > 1.96 / sqrt(45), "*", ""))) |>
+  select(site_id, stat, r1) |>
+  pivot_wider(names_from = stat, values_from = r1) |>
+  rename(Site = site_id, `Mean temp.` = TA_mean, `Warmest day` = TA_max,
+         `Annual precip.` = P_sum, `Wettest day` = P_max) |>
+  kable(align = "lcccc")
+```
+
+Annual mean temperature rises at four of the five towers (@fig-series): the LOESS curves at DE-Lnf, FI-Let, US-Kon and CN-Lch climb by `r sprintf("%.1f", min(results$total[results$stat=="TA_mean" & results$sig_mk]))`–`r sprintf("%.1f", max(results$total[results$stat=="TA_mean" & results$sig_mk]))` K over the 45 years (Sen's slope × 44 years), while AU-Cpr stays nearly flat. The warmest day follows a similar pattern but with much more year-to-year noise. Precipitation is dominated by large year-to-year variability; only US-Kon and AU-Cpr show a visible decline of the annual sum, and none of the wettest-day series shows an obvious drift.
+
+The annual mean temperature series are clearly autocorrelated (@tbl-acf; r₁ = `r sprintf("%.2f", min(results$r1[results$stat=="TA_mean" & results$site_id!="AU-Cpr"]))`–`r sprintf("%.2f", max(results$r1[results$stat=="TA_mean"]))` at the four warming towers). This autocorrelation is mostly the trend itself: a series that rises steadily has similar values in neighbouring years. The precipitation series have small, partly negative r₁ and behave like independent values.
+
+## Tests for non-stationarity
+
+```{r}
+#| label: tbl-tests
+#| tbl-cap: "Tests for non-stationarity of all 20 annual series (ERA5, 1981–2025, n = 45, α = 0.05). MK = Mann–Kendall test (τ = Kendall's tau); MK-PW = Mann–Kendall after pre-whitening (Yue & Wang, 2002); Sen = Sen's slope per decade with 95 % confidence interval; Change = Sen's slope × 44 years; Pettitt year = last year before the change point; Jump = median after minus median before. Units: K for temperature, mm for annual precipitation, mm d⁻¹ for the wettest day. Bold p-values are < 0.05. Agree = both tests reject H₀ or both do not."
+bold_p <- function(p) ifelse(p < 0.05, paste0("**", fmt_p(p), "**"), fmt_p(p))
+dig <- function(stat) ifelse(stat %in% c("TA_mean", "TA_max"), 2, 1)
+
+results |>
+  rowwise() |>
+  mutate(Sen = sprintf("%+.*f [%+.*f, %+.*f]", dig(stat), sen, dig(stat), sen_lo, dig(stat), sen_hi),
+         Change = sprintf("%+.*f", dig(stat), total),
+         Jump = sprintf("%+.*f", dig(stat), jump)) |>
+  ungroup() |>
+  mutate(Statistic = stat_info$label[match(stat, stat_info$stat)],
+         Statistic = sub(" \\(.*\\)", "", Statistic),
+         tau = sprintf("%.2f", tau),
+         p_mk = bold_p(p_mk), p_pw = bold_p(p_pw), p_pettitt = bold_p(p_pettitt)) |>
+  arrange(stat, site_id) |>
+  select(Statistic, Site = site_id, `MK τ` = tau, `p (MK)` = p_mk,
+         `p (MK-PW)` = p_pw, `Sen per decade [95 % CI]` = Sen,
+         `Change 1981–2025` = Change, `Pettitt year` = cp_year,
+         `p (Pettitt)` = p_pettitt, Jump, Agree = agree) |>
+  kable(align = "llcccrrcccc")
+```
+
+```{r}
+#| label: fig-sen
+#| fig-width: 9
+#| fig-height: 4.2
+#| fig-cap: "Sen's slope per decade with its 95 % confidence interval for each tower and statistic. Filled points: Mann–Kendall p < 0.05; open points: not significant. The vertical line marks zero change."
+results |>
+  mutate(sig = ifelse(sig_mk, "MK p < 0.05", "not significant"),
+         stat_lab = factor(stat, levels = stat_info$stat,
+                           labels = c("Mean temperature\n(K per decade)", "Warmest day\n(K per decade)",
+                                      "Annual precipitation\n(mm per decade)", "Wettest day\n(mm d⁻¹ per decade)")),
+         site_id = factor(site_id, levels = rev(site_levels))) |>
+  ggplot(aes(sen, site_id, colour = site_id)) +
+  geom_vline(xintercept = 0, colour = "grey50") +
+  geom_errorbarh(aes(xmin = sen_lo, xmax = sen_hi), height = 0, linewidth = 0.8) +
+  geom_point(aes(shape = sig), size = 3, fill = "white", stroke = 1.2) +
+  scale_shape_manual(values = c("MK p < 0.05" = 16, "not significant" = 21), name = NULL) +
+  scale_colour_manual(values = site_cols, guide = "none") +
+  facet_wrap(~ stat_lab, scales = "free_x", nrow = 1) +
+  labs(x = "Sen's slope per decade", y = NULL) +
+  theme(legend.position = "bottom", strip.text = element_text(size = 8.5))
+```
+
+```{r}
+#| label: summary-numbers
+r <- function(site, s) results |> filter(site_id == site, stat == s)
+n_sig <- function(s, col = "sig_mk") sum(results[[col]][results$stat == s])
+n_agree <- sum(results$agree == "yes")
+```
+
+**Temperature (RQ1).** The annual mean temperature increased significantly at four towers (@tbl-tests, @fig-sen). The strongest warming is at DE-Lnf (`r sprintf("%+.2f", r("DE-Lnf","TA_mean")$sen)` K per decade, `r sprintf("%+.1f", r("DE-Lnf","TA_mean")$total)` K over 1981–2025), followed by FI-Let (`r sprintf("%+.2f", r("FI-Let","TA_mean")$sen)` K per decade), US-Kon and CN-Lch. At AU-Cpr the trend is small (`r sprintf("%+.2f", r("AU-Cpr","TA_mean")$sen)` K per decade) and not significant (p = `r fmt_p(r("AU-Cpr","TA_mean")$p_mk)`). The warmest day of the year warmed by `r sprintf("%.2f", min(results$sen[results$stat=="TA_max" & results$sig_mk]))`–`r sprintf("%.2f", max(results$sen[results$stat=="TA_max" & results$sig_mk]))` K per decade at the same four towers (all MK p < 0.05). At DE-Lnf, FI-Let and CN-Lch the warmest day warmed as fast as or faster than the mean, at US-Kon more slowly; again there is no significant trend at AU-Cpr (p = `r fmt_p(r("AU-Cpr","TA_max")$p_mk)`).
+
+**Precipitation (RQ2).** None of the five wettest-day series has a significant trend (MK p = `r fmt_p(min(results$p_mk[results$stat=="P_max"]))`–`r fmt_p(max(results$p_mk[results$stat=="P_max"]))`) or a significant jump; the Sen's slopes are small compared with their wide confidence intervals and differ in sign. The annual sum did not change at DE-Lnf, FI-Let and CN-Lch, but it *decreased* significantly at US-Kon (`r sprintf("%+.0f", r("US-Kon","P_sum")$sen)` mm per decade, `r sprintf("%+.0f", r("US-Kon","P_sum")$total)` mm over 45 years) and at AU-Cpr (`r sprintf("%+.0f", r("AU-Cpr","P_sum")$sen)` mm per decade; the total change of `r sprintf("%+.0f", r("AU-Cpr","P_sum")$total)` mm is `r sprintf("%.0f", -100*r("AU-Cpr","P_sum")$total/mean(annual$P_sum[annual$site_id=="AU-Cpr"]))` % of the mean annual sum of `r sprintf("%.0f", mean(annual$P_sum[annual$site_id=="AU-Cpr"]))` mm).
+
+**Do the two methods agree?** Mann–Kendall and Pettitt agree for `r n_agree` of the 20 series. Where both reject H₀, the Pettitt change points of annual mean temperature all fall between `r min(results$cp_year[results$stat=="TA_mean" & results$sig_pt])` and `r max(results$cp_year[results$stat=="TA_mean" & results$sig_pt])`, and the jump (`r sprintf("%+.1f", min(results$jump[results$stat=="TA_mean" & results$sig_pt]))` to `r sprintf("%+.1f", max(results$jump[results$stat=="TA_mean" & results$sig_pt]))` K) is about half of the total Sen's slope change, as expected when a steady trend is split into two halves. The disagreements (`r paste(with(filter(results, agree == "no"), paste(site_id, sub(" \\(.*\\)", "", tolower(stat_info$label[match(stat, stat_info$stat)])))), collapse = "; ")`) are all borderline cases with p-values near 0.05 in one of the tests. Both tests detect non-stationarity, but they cannot tell a gradual trend from a step: a steady trend also produces a "change point" in the middle of the record, and a step also produces a significant Mann–Kendall trend.
+
+**What autocorrelation means for the p-values.** Mann–Kendall assumes independent years. With positive autocorrelation the 45 years carry less independent information than 45 independent values, so the variance of the test statistic is underestimated and the p-values are too small: a trend looks more significant than it is. After pre-whitening, the p-values of the mean temperature series increase considerably (e.g. DE-Lnf from `r fmt_p(r("DE-Lnf","TA_mean")$p_mk)` to `r fmt_p(r("DE-Lnf","TA_mean")$p_pw)`, CN-Lch from `r fmt_p(r("CN-Lch","TA_mean")$p_mk)` to `r fmt_p(r("CN-Lch","TA_mean")$p_pw)`), but the four warming trends stay significant. The decision changes for `r sum((results$p_mk < 0.05) != (results$p_pw < 0.05))` of the 20 series: `r paste(with(filter(results, (p_mk < 0.05) != (p_pw < 0.05)), sprintf("%s %s (p = %s → %s)", site_id, sub(" \\(.*\\)", "", tolower(stat_info$label[match(stat, stat_info$stat)])), fmt_p(p_mk), fmt_p(p_pw))), collapse = "; ")`. Pre-whitening is conservative, because in a trending series part of r₁ is caused by the trend itself, and removing it also removes part of the trend. The true p-values are therefore probably somewhere between the two columns. For the precipitation series r₁ is small or negative, so autocorrelation hardly matters there.
+
+## Extreme value analysis of the wettest day
+
+```{r}
+#| label: eva
+Tret <- c(10, 20, 50)
+gring <- function(x) {                       # Gringorten plotting position
+  n <- length(x); m <- rank(x, ties.method = "first")
+  p <- (m - 0.44) / (n + 0.12)
+  tibble(x = x, p = p, T = 1 / (1 - p))
+}
+
+fit_site <- function(x, B = 2000) {
+  lm_x  <- lmoms(x)
+  gev   <- pargev(lm_x)
+  gum   <- pargum(lm_x)
+  # bootstrap of the return levels (non-parametric, as in Block 7)
+  boot <- t(replicate(B, {
+    xb <- sample(x, replace = TRUE)
+    pb <- tryCatch(pargev(lmoms(xb)), error = function(e) NULL)
+    if (is.null(pb) || !isTRUE(are.pargev.valid(pb, nowarn = TRUE))) rep(NA, length(Tret) + 1)
+    else c(quagev(1 - 1 / Tret, pb), -pb$para["kappa"])
+  }))
+  ci <- apply(boot, 2, quantile, c(0.025, 0.975), na.rm = TRUE)
+  ad_gev <- ad.test(x, null = function(q) cdfgev(q, gev))
+  ad_gum <- ad.test(x, null = function(q) cdfgum(q, gum))
+  emp <- gring(x)
+  ppcc <- cor(sort(x), quagev(sort(emp$p), gev))
+  list(gev = gev, gum = gum, boot = boot,
+       table = tibble(mu = gev$para["xi"], sigma = gev$para["alpha"],
+                      shape = -gev$para["kappa"],
+                      shape_lo = ci[1, 4], shape_hi = ci[2, 4],
+                      A2_gev = unname(ad_gev$statistic), p_gev = ad_gev$p.value,
+                      A2_gum = unname(ad_gum$statistic), p_gum = ad_gum$p.value,
+                      ppcc = ppcc,
+                      RL10 = quagev(0.90, gev), RL10_lo = ci[1, 1], RL10_hi = ci[2, 1],
+                      RL20 = quagev(0.95, gev), RL20_lo = ci[1, 2], RL20_hi = ci[2, 2],
+                      RL50 = quagev(0.98, gev), RL50_lo = ci[1, 3], RL50_hi = ci[2, 3],
+                      x_max = max(x), T_xmax_gev = 1 / (1 - cdfgev(max(x), gev)),
+                      year_max = NA))
+}
+
+eva <- lapply(setNames(site_levels, site_levels), function(s) {
+  d <- annual |> filter(site_id == s)
+  f <- fit_site(d$P_max)
+  f$table$year_max <- d$year[which.max(d$P_max)]
+  f$data <- d
+  f
+})
+eva_tab <- bind_rows(lapply(eva, `[[`, "table"), .id = "site_id")
+```
+
+I show the full diagnostics for **DE-Lnf** (Leinefelde), the tower in Germany; the results for all five towers are in @tbl-eva. The Step 3 tests found no trend and no jump in the wettest-day series at DE-Lnf (MK p = `r fmt_p(r("DE-Lnf","P_max")$p_mk)`, Pettitt p = `r fmt_p(r("DE-Lnf","P_max")$p_pettitt)`), so the stationarity assumption of the analysis is not contradicted.
+
+```{r}
+#| label: fig-eva-rl
+#| fig-width: 9
+#| fig-height: 5
+#| fig-cap: "Return-level plot of the wettest day of the year at DE-Lnf (ERA5, 1981–2025). Points: the 45 annual maxima at their empirical return period (Gringorten plotting position). Solid line: GEV fitted by L-moments, with its 95 % bootstrap confidence band (2000 resamples). Dashed line: Gumbel fitted by L-moments. Diamonds: GEV return levels for T = 10, 20 and 50 years. The x-axis is logarithmic."
+site_show <- "DE-Lnf"
+e <- eva[[site_show]]
+Fgrid <- 1 - 1 / exp(seq(log(1.01), log(200), length.out = 300))
+# bootstrap band over the full range of return periods
+set.seed(2026)
+bb <- t(replicate(2000, {
+  pb <- tryCatch(pargev(lmoms(sample(e$data$P_max, replace = TRUE))), error = function(err) NULL)
+  if (is.null(pb) || !isTRUE(are.pargev.valid(pb, nowarn = TRUE))) rep(NA, length(Fgrid)) else quagev(Fgrid, pb)
+}))
+curve_df <- tibble(T = 1 / (1 - Fgrid), gev = quagev(Fgrid, e$gev), gum = quagum(Fgrid, e$gum),
+                   lo = apply(bb, 2, quantile, 0.025, na.rm = TRUE),
+                   hi = apply(bb, 2, quantile, 0.975, na.rm = TRUE))
+emp <- gring(e$data$P_max)
+rl_pts <- tibble(T = Tret, x = quagev(1 - 1 / Tret, e$gev))
+
+ggplot(curve_df, aes(T)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), fill = site_cols[site_show], alpha = 0.18) +
+  geom_line(aes(y = gum, linetype = "Gumbel (L-moments)", colour = "Gumbel (L-moments)"), linewidth = 0.6) +
+  geom_line(aes(y = gev, linetype = "GEV (L-moments)", colour = "GEV (L-moments)"), linewidth = 1) +
+  geom_point(data = emp, aes(T, x), size = 2, colour = "grey20") +
+  geom_point(data = rl_pts, aes(T, x), shape = 23, size = 3.5,
+             fill = "white", colour = site_cols[site_show], stroke = 1.2) +
+  geom_text(data = rl_pts, aes(T, x, label = sprintf("%.1f", x)), vjust = -1.2, size = 3.3) +
+  scale_x_log10(breaks = c(1, 2, 5, 10, 20, 50, 100, 200)) +
+  scale_linetype_manual(values = c("GEV (L-moments)" = "solid", "Gumbel (L-moments)" = "dashed"),
+                        name = NULL) +
+  scale_colour_manual(values = c("GEV (L-moments)" = unname(site_cols[site_show]),
+                                 "Gumbel (L-moments)" = "grey30"), name = NULL) +
+  labs(x = "Return period T (years)", y = "Wettest day of the year (mm d⁻¹)") +
+  theme(legend.position = c(0.2, 0.88), legend.key.width = unit(1.5, "cm"))
+```
+
+```{r}
+#| label: fig-eva-diag
+#| fig-width: 9
+#| fig-height: 4.3
+#| fig-cap: "Goodness of fit of the GEV (L-moments) to the 45 annual maxima of daily precipitation at DE-Lnf. Left: Q-Q plot, observed values against GEV quantiles at the Gringorten probabilities. Right: probability (P-P) plot, GEV non-exceedance probability against the Gringorten probability. Points on the 1:1 line mean a perfect fit."
+qq <- emp |> mutate(model_q = quagev(p, e$gev), model_p = cdfgev(x, e$gev))
+p1 <- ggplot(qq, aes(model_q, x)) +
+  geom_abline(colour = "grey50") +
+  geom_point(colour = site_cols[site_show], size = 2) +
+  coord_equal() +
+  labs(x = "GEV quantile (mm d⁻¹)", y = "Observed (mm d⁻¹)", title = "Q-Q plot")
+p2 <- ggplot(qq, aes(p, model_p)) +
+  geom_abline(colour = "grey50") +
+  geom_point(colour = site_cols[site_show], size = 2) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "Empirical probability (Gringorten)", y = "GEV probability", title = "Probability plot")
+p1 + p2
+```
+
+```{r}
+#| label: deln-numbers
+t1 <- eva_tab |> filter(site_id == site_show)
+```
+
+At DE-Lnf the GEV parameters are μ = `r sprintf("%.1f", t1$mu)` mm d⁻¹ (location), σ = `r sprintf("%.1f", t1$sigma)` mm d⁻¹ (scale) and ξ = `r sprintf("%.2f", t1$shape)` (shape, 95 % bootstrap CI `r sprintf("%.2f", t1$shape_lo)` to `r sprintf("%.2f", t1$shape_hi)`). The positive shape points to a heavy, unbounded upper tail (Fréchet type), as is typical for daily precipitation maxima, but the confidence interval includes ξ = 0 (Gumbel). The points lie close to the 1:1 lines in the Q-Q and probability plots (@fig-eva-diag), and the probability plot correlation is r = `r sprintf("%.3f", t1$ppcc)`. The Anderson–Darling statistic is lower for the GEV (A² = `r sprintf("%.2f", t1$A2_gev)`) than for the Gumbel distribution (A² = `r sprintf("%.2f", t1$A2_gum)`); neither is rejected (p = `r fmt_p(t1$p_gev)` and `r fmt_p(t1$p_gum)`). The Gumbel line runs below the GEV at long return periods (@fig-eva-rl), because it has no shape parameter for the heavier tail. The GEV return levels are `r sprintf("%.1f", t1$RL10)` mm d⁻¹ (T = 10 years), `r sprintf("%.1f", t1$RL20)` mm d⁻¹ (20 years) and `r sprintf("%.1f", t1$RL50)` mm d⁻¹ (50 years, 95 % CI `r sprintf("%.1f", t1$RL50_lo)`–`r sprintf("%.1f", t1$RL50_hi)` mm d⁻¹). The wettest day in the record (`r sprintf("%.1f", t1$x_max)` mm in `r t1$year_max`) has a GEV return period of about `r sprintf("%.0f", t1$T_xmax_gev)` years.
+
+```{r}
+#| label: tbl-eva
+#| tbl-cap: "GEV fitted by L-moments to the annual maximum daily precipitation (ERA5, 1981–2025, n = 45) at all five towers. μ, σ: location and scale (mm d⁻¹); ξ: shape with 95 % bootstrap CI (ξ > 0 heavy tail; ξ = 0 Gumbel). A²: Anderson–Darling statistic of the GEV and, for comparison, of the Gumbel fit (lower = better), with p-value of the GEV. Return levels in mm d⁻¹ with 95 % bootstrap confidence interval (2000 resamples). Max: largest observed value (year) and its GEV return period."
+eva_tab |>
+  transmute(Site = site_id,
+            `μ` = sprintf("%.1f", mu), `σ` = sprintf("%.1f", sigma),
+            `ξ [95 % CI]` = sprintf("%.2f [%.2f, %.2f]", shape, shape_lo, shape_hi),
+            `A² GEV (p)` = sprintf("%.2f (%s)", A2_gev, fmt_p(p_gev)),
+            `A² Gumbel` = sprintf("%.2f", A2_gum),
+            `T = 10 yr` = sprintf("%.1f [%.1f–%.1f]", RL10, RL10_lo, RL10_hi),
+            `T = 20 yr` = sprintf("%.1f [%.1f–%.1f]", RL20, RL20_lo, RL20_hi),
+            `T = 50 yr` = sprintf("%.1f [%.1f–%.1f]", RL50, RL50_lo, RL50_hi),
+            `Max (year), T` = sprintf("%.1f (%d), %.0f yr", x_max, year_max, T_xmax_gev)) |>
+  kable(align = "lcccccccc")
+```
+
+At all five towers the fitted shape parameter is positive (ξ = `r sprintf("%.2f", min(eva_tab$shape))`–`r sprintf("%.2f", max(eva_tab$shape))`), but its bootstrap confidence interval includes zero at `r ifelse(all(eva_tab$shape_lo < 0), "all five towers", paste(sum(eva_tab$shape_lo < 0), "of the five towers"))`; with 45 values, the data cannot clearly separate a GEV from a Gumbel distribution (@tbl-eva). The GEV fits are not rejected at any tower. The 50-year return levels range from `r sprintf("%.0f", min(eva_tab$RL50))` mm d⁻¹ at `r eva_tab$site_id[which.min(eva_tab$RL50)]` to `r sprintf("%.0f", max(eva_tab$RL50))` mm d⁻¹ at `r eva_tab$site_id[which.max(eva_tab$RL50)]`, where summer monsoon storms bring the heaviest rain. Relative to the annual sum, the wettest days are most important at AU-Cpr: a 50-year day there brings about `r sprintf("%.0f", 100*eva_tab$RL50[eva_tab$site_id=="AU-Cpr"]/mean(annual$P_sum[annual$site_id=="AU-Cpr"]))` % of the mean annual precipitation.
+
+# Discussion
+
+**RQ1 – Has temperature increased, most at the boreal site?** Partly. Annual mean temperature and the warmest day of the year increased significantly at DE-Lnf, FI-Let, US-Kon and CN-Lch, by about 0.25–0.55 K per decade, as expected. At three of these towers the warmest day warmed as fast as or faster than the mean, so heat extremes have shifted together with the mean climate. However, the strongest trend is not at FI-Let but at DE-Lnf. A likely reason is that Europe as a whole has warmed faster than the global land average since the 1980s, partly because of less aerosol pollution and more frequent summer high-pressure situations, so central Germany warms about as fast as southern Finland; the clearest high-latitude amplification is found further north than 60° N. The hypothesis also fails at AU-Cpr, where neither statistic changed significantly. This is surprising, because station records show warming over most of Australia. The trend estimate is positive but small; possible reasons are the large year-to-year variability driven by the El Niño–Southern Oscillation and the Indian Ocean Dipole, which can hide a trend in 45 years, and a weaker representation of this semi-arid inland region in ERA5. A comparison with a nearby station of the Australian Bureau of Meteorology would be needed to decide. For the beech forest at DE-Lnf and the crops at CN-Lch, a warmer hottest day of 2–2.5 K since 1981 means more frequent heat stress during the growing season.
+
+**RQ2 – Has the wettest day become wetter?** No. The hypothesis is not supported at any of the five towers: no wettest-day series shows a significant trend or jump. The annual sum stayed constant at three towers, as expected, but decreased at US-Kon and AU-Cpr. The thermodynamic argument (+7 % per K) predicts only a small increase: with about 1–2 K warming, roughly 7–14 % more rain on the wettest day, i.e. 1.5–6 mm d⁻¹. This is smaller than the year-to-year variability of the wettest day (standard deviation `r sprintf("%.0f", min(tapply(annual$P_max, annual$site_id, sd)))`–`r sprintf("%.0f", max(tapply(annual$P_max, annual$site_id, sd)))` mm d⁻¹ at my towers), so 45 years are too short to detect it with a Mann–Kendall test. In addition, a 31-km grid cell smooths out the short convective storms in which the intensification is strongest (see limitations). The decreasing annual sums at US-Kon and AU-Cpr are consistent with the drying of the US Great Plains after the wet 1990s and with the long drought periods in south-eastern Australia (e.g. the Millennium Drought 2001–2009), but because the Pettitt change points fall near 2000, they could be a shift between wet and dry decades rather than a lasting trend.
+
+**What does a 45-year record mean for the 50-year return level?** The 50-year return level lies just beyond the length of the record, so it is an extrapolation of the fitted distribution, not a value we have "seen". The chance that a 50-year event does not occur at all in 45 years is (1 − 1/50)⁴⁵ = `r sprintf("%.2f", (1-1/50)^45)`, and the largest observed value could just as well be a 20-year or a 100-year event. This shows up in the wide confidence intervals: at DE-Lnf the 95 % CI of the 50-year level spans `r sprintf("%.0f", t1$RL50_hi - t1$RL50_lo)` mm d⁻¹, about `r sprintf("%.0f", 100*(t1$RL50_hi - t1$RL50_lo)/t1$RL50)` % of the estimate, compared with `r sprintf("%.0f", 100*(t1$RL10_hi - t1$RL10_lo)/t1$RL10)` % for the 10-year level. The result also depends on choices that the data cannot settle: the shape parameter (GEV vs. Gumbel differ most at T = 50) and the plotting position (with Gringorten the largest of 45 values gets T ≈ 81 years, with Weibull only T = 46 years). The 50-year values should therefore be used with their confidence intervals.
+
+**What if the series is not stationary?** The GEV analysis assumes that all 45 annual maxima come from the same distribution. For the wettest day, Step 3 found no trend or jump, so the assumption is not contradicted, although a small trend could remain undetected. If a series has a trend, a single stationary fit mixes the colder (or drier) early years with the later years: the return levels describe an average of 1981–2025 and underestimate the present-day risk. In addition, the trend inflates the spread of the sample, which distorts the scale and shape parameters. One solution is a non-stationary GEV in which the location parameter changes with time. As an illustration I fitted this model (maximum likelihood, `extRemes::fevd`) to the warmest day at DE-Lnf, where Step 3 found a significant trend:
+
+```{r}
+#| label: nonstat
+x_t <- annual |> filter(site_id == "DE-Lnf") |> mutate(t = year - 1981) |> as.data.frame()
+fit0 <- fevd(TA_max, data = x_t, type = "GEV", method = "MLE")
+fit1 <- fevd(TA_max, data = x_t, type = "GEV", method = "MLE", location.fun = ~ t)
+lr   <- lr.test(fit0, fit1)
+p0 <- fit0$results$par; p1 <- fit1$results$par
+rl50_stat <- qevd(0.98, p0["location"], p0["scale"], p0["shape"])
+rl50_1981 <- qevd(0.98, p1["mu0"],                 p1["scale"], p1["shape"])
+rl50_2025 <- qevd(0.98, p1["mu0"] + p1["mu1"] * 44, p1["scale"], p1["shape"])
+# how often is the stationary 50-year level exceeded under 2025 conditions?
+T_2025 <- 1 / (1 - pevd(rl50_stat, p1["mu0"] + p1["mu1"] * 44, p1["scale"], p1["shape"]))
+```
+
+The model with a linear trend in the location fits significantly better (likelihood-ratio test p = `r fmt_p(lr$p.value)`; location shift `r sprintf("%+.2f", 10*p1["mu1"])` K per decade). The stationary 50-year warmest day is `r sprintf("%.1f", rl50_stat)` °C, but the non-stationary model gives `r sprintf("%.1f", rl50_1981)` °C for the climate of 1981 and `r sprintf("%.1f", rl50_2025)` °C for 2025. Under 2025 conditions, the "stationary 50-year" value is already reached about every `r sprintf("%.0f", T_2025)` years. For trending series, return periods therefore only make sense for a stated reference year.
+
+**Limitations.** The two most important limitations are:
+
+1. *ERA5 is gridded, not measured at the tower.* Each value is an average over a grid cell of about 31 km and comes from a model. This affects precipitation extremes most: short, local convective storms are smoothed out, so the wettest days and the return levels are probably underestimated compared with a rain gauge at the tower. The FLUXNET downscaling corrects systematic offsets in the mean, but not this loss of small-scale extremes.
+2. *Short record and inhomogeneities.* 45 values give low power to detect small trends (RQ2) and wide confidence intervals for the 50-year level. In addition, the observing system that ERA5 assimilates changed over time (e.g. more satellite data from the late 1990s on), which can cause artificial jumps; some of the Pettitt change points around 1996–2004 could partly reflect this rather than climate. Finally, with 20 series tested at α = 0.05, about one significant result is expected by chance.
+
+# References
+
+**FLUXNET site data**
+
+* Klosterhalfen, A., Knohl, A., Markwitz, C., Tiedemann, F. (2026). Fluxnet Archive Product from Leinefelde, 2002–2024, FLUXNET. https://hdl.handle.net/11676/Iy6uj-QptZzaR9BFnqiv4hF6
+* Korkiakoski, M., Aaltonen, H., Aurela, M., Hatakka, J., Laurila, T., Lohila, A., Rainne, J., Tuovinen, J. (2026). Fluxnet Archive Product from Lettosuo, 2010–2025, FLUXNET. https://hdl.handle.net/11676/lJA2M5NajEvo4LNStPxtuMhX
+* Brunsell, N. (2026). AmeriFlux FLUXNET-1F US-Kon Konza Prairie LTER (KNZ), Ver. v1.3_r1, AmeriFlux AMP (Dataset). https://doi.org/10.17190/AMF/2316062
+* Zhang, Y. (2026). Fluxnet Archive Product from Luancheng, 2008–2020, FLUXNET. https://hdl.handle.net/11676/z2J76ckVo1ywgV-s6QoYLklQ
+* Meyer, W., Ewenz, C., Koerber, G., Lubcke, T. (2026). Calperum Chowilla FLUXNET Release 2026_r1. Version 2026_r1. Terrestrial Ecosystem Research Network (TERN) (Dataset).
+* Pastorello, G. et al. (2020). The FLUXNET2015 dataset and the ONEFlux processing pipeline for eddy covariance data. *Scientific Data* 7, 225. https://doi.org/10.1038/s41597-020-0534-3
+
+**Data and methods**
+
+* Coles, S. (2001). *An Introduction to Statistical Modeling of Extreme Values.* Springer, London.
+* Cunnane, C. (1978). Unbiased plotting positions – a review. *Journal of Hydrology* 37, 205–222.
+* Gringorten, I. I. (1963). A plotting rule for extreme probability paper. *Journal of Geophysical Research* 68, 813–814.
+* Hersbach, H. et al. (2020). The ERA5 global reanalysis. *Quarterly Journal of the Royal Meteorological Society* 146, 1999–2049.
+* Hosking, J. R. M. (1990). L-moments: analysis and estimation of distributions using linear combinations of order statistics. *Journal of the Royal Statistical Society B* 52, 105–124.
+* Kendall, M. G. (1975). *Rank Correlation Methods.* Griffin, London.
+* Mann, H. B. (1945). Nonparametric tests against trend. *Econometrica* 13, 245–259.
+* Pettitt, A. N. (1979). A non-parametric approach to the change-point problem. *Applied Statistics* 28, 126–135.
+* Sen, P. K. (1968). Estimates of the regression coefficient based on Kendall's tau. *Journal of the American Statistical Association* 63, 1379–1389.
+* Vuichard, N., Papale, D. (2015). Filling the gaps in meteorological continuous data measured at FLUXNET sites with ERA-Interim reanalysis. *Earth System Science Data* 7, 157–171.
+* Yue, S., Wang, C. Y. (2002). Applicability of prewhitening to eliminate the influence of serial correlation on the Mann-Kendall test. *Water Resources Research* 38(6), 1068.
+
+**R and packages**
+
+* R Core Team (2025). *R: A Language and Environment for Statistical Computing.* R Foundation for Statistical Computing, Vienna.
+* Asquith, W. H. lmomco – L-moments, censored L-moments, trimmed L-moments, L-comoments, and many distributions. R package.
+* Gilleland, E., Katz, R. W. (2016). extRemes 2.0: An extreme value analysis package in R. *Journal of Statistical Software* 72(8), 1–39.
+* Patakamuri, S. K., O'Brien, N. modifiedmk: Modified versions of Mann Kendall and Spearman's Rho trend tests. R package.
+* Pohlert, T. trend: Non-parametric trend tests and change-point detection. R package.
+* Faraway, J., Marsaglia, G., Marsaglia, J., Baddeley, A. goftest: Classical goodness-of-fit tests for univariate distributions. R package.
+* Wickham, H. (2016). *ggplot2: Elegant Graphics for Data Analysis.* Springer, New York. Further packages: dplyr, tidyr, patchwork, knitr, here.
+
+```{r}
+#| label: session
+#| echo: false
+#| results: asis
+pk <- c("trend", "modifiedmk", "lmomco", "goftest", "extRemes", "ggplot2", "dplyr")
+cat("*Package versions used for this report:* ",
+    paste0(pk, " ", sapply(pk, function(p) as.character(packageVersion(p))), collapse = ", "),
+    "; ", R.version.string, ".\n", sep = "")
+```
